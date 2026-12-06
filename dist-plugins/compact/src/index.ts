@@ -32,7 +32,8 @@ function parseCompactTrigger(text, trigger) {
   const trig = (trigger ?? "").trim();
   const body = (text ?? "").trim();
   if (!trig || !body) return { matched: false, note: "" };
-  for (const candidate of [body, ...body.split(/\r?\n/)]) {
+  const lines = body.split(/\r?\n/);
+  for (const candidate of [body, lines[lines.length - 1] ?? ""]) {
     const line = candidate.trim();
     if (line === trig) return { matched: true, note: "" };
     if (line.startsWith(trig) && /\s/.test(line.charAt(trig.length))) {
@@ -100,36 +101,6 @@ function buildSummaryInstruction(transcript, directive) {
 function plainTranscript(messages) {
   return messages.map((m) => `${m.role}: ${m.text}`).join("\n\n");
 }
-function chunkTranscript(messages, maxChars) {
-  const budget = Math.max(1, Math.floor(maxChars));
-  const chunks = [];
-  let current = "";
-  const flush = () => {
-    if (current) chunks.push(current);
-    current = "";
-  };
-  for (const m of messages) {
-    const block = `${m.role}: ${m.text}`;
-    if (block.length > budget) {
-      flush();
-      for (let i = 0; i < block.length; i += budget) {
-        chunks.push(block.slice(i, i + budget));
-      }
-      continue;
-    }
-    const candidate = current ? `${current}
-
-${block}` : block;
-    if (candidate.length > budget) {
-      flush();
-      current = block;
-    } else {
-      current = candidate;
-    }
-  }
-  flush();
-  return chunks;
-}
 function buildChunkSummaryInstruction(chunk, index, total) {
   const fenced = chunk.trim().replace(/<<<TRANSCRIPT|TRANSCRIPT>>>/g, "[\u2026]");
   return [
@@ -158,36 +129,132 @@ function buildReduceInstruction(partialNotes, directive) {
     "NOTES>>>"
   ].join("\n");
 }
+async function splitTextToFit(text, makeInstruction, countTokens, budgetTokens) {
+  if (await countTokens(makeInstruction(text)) <= budgetTokens) {
+    return [text];
+  }
+  if (await countTokens(makeInstruction("")) > budgetTokens) {
+    throw new Error(
+      "The summary token budget is too small for the instruction wrapper. Increase Max tokens per summary call or shorten Summary instructions."
+    );
+  }
+  const pieces = [];
+  let remaining = text;
+  while (remaining) {
+    let low = 1;
+    let high = remaining.length;
+    let best = 0;
+    while (low <= high) {
+      const mid = Math.floor((low + high) / 2);
+      if (await countTokens(makeInstruction(remaining.slice(0, mid))) <= budgetTokens) {
+        best = mid;
+        low = mid + 1;
+      } else {
+        high = mid - 1;
+      }
+    }
+    if (best === 0) {
+      throw new Error("Unable to fit a summary chunk within the token budget.");
+    }
+    pieces.push(remaining.slice(0, best));
+    remaining = remaining.slice(best);
+  }
+  return pieces;
+}
+async function packPartsToFit(parts, makeInstruction, countTokens, budgetTokens) {
+  const batches = [];
+  let current = [];
+  const flush = () => {
+    if (current.length) batches.push(current);
+    current = [];
+  };
+  for (const part of parts) {
+    if (current.length) {
+      const candidate = [...current, part].join("\n\n");
+      if (await countTokens(makeInstruction(candidate)) <= budgetTokens) {
+        current.push(part);
+        continue;
+      }
+      flush();
+    }
+    if (await countTokens(makeInstruction(part)) <= budgetTokens) {
+      current = [part];
+      continue;
+    }
+    const pieces = await splitTextToFit(
+      part,
+      makeInstruction,
+      countTokens,
+      budgetTokens
+    );
+    for (const piece of pieces) batches.push([piece]);
+  }
+  flush();
+  return batches;
+}
+async function reducePartials(partials, deps) {
+  const { summarize, countTokens, budgetTokens, directive } = deps;
+  if (!partials.length) return "";
+  let current = [...partials];
+  for (let round = 0; round < 32; round++) {
+    const combined = current.join("\n\n");
+    const finalInstruction = buildReduceInstruction(combined, directive);
+    if (await countTokens(finalInstruction) <= budgetTokens) {
+      return (await summarize(finalInstruction)).trim();
+    }
+    const batches = await packPartsToFit(
+      current,
+      (notes) => buildReduceInstruction(notes, directive),
+      countTokens,
+      budgetTokens
+    );
+    const next = [];
+    for (const batch of batches) {
+      const instruction = buildReduceInstruction(batch.join("\n\n"), directive);
+      const note = (await summarize(instruction)).trim();
+      if (note) next.push(note);
+    }
+    if (!next.length) return "";
+    const previousTokens = await countTokens(combined);
+    const nextTokens = await countTokens(next.join("\n\n"));
+    if (next.length >= current.length && nextTokens >= previousTokens) {
+      throw new Error(
+        "The summary model did not reduce the partial notes. Increase the summary budget or try a different model."
+      );
+    }
+    current = next;
+  }
+  throw new Error("Summary merging did not converge after 32 rounds.");
+}
 async function summarizeTranscript(messages, deps) {
   const { summarize, countTokens, budgetTokens, directive } = deps;
   const plain = plainTranscript(messages);
-  if (await countTokens(buildSummaryInstruction(plain, directive)) <= budgetTokens) {
-    return (await summarize(buildSummaryInstruction(plain, directive))).trim();
+  const singleInstruction = buildSummaryInstruction(plain, directive);
+  if (await countTokens(singleInstruction) <= budgetTokens) {
+    return (await summarize(singleInstruction)).trim();
   }
-  const charsPerToken = plain.length / Math.max(1, await countTokens(plain));
-  const chunkWrapperTokens = await countTokens(
-    buildChunkSummaryInstruction("", 1, 9)
+  const parts = messages.map((m) => `${m.role}: ${m.text}`);
+  const batches = await packPartsToFit(
+    parts,
+    (chunk) => buildChunkSummaryInstruction(
+      chunk,
+      Number.MAX_SAFE_INTEGER,
+      Number.MAX_SAFE_INTEGER
+    ),
+    countTokens,
+    budgetTokens
   );
-  const chunkBudget = Math.max(1, budgetTokens - chunkWrapperTokens);
-  const maxChars = Math.max(1, Math.floor(chunkBudget * charsPerToken));
-  const chunks = chunkTranscript(messages, maxChars);
   const partials = [];
-  for (const [i, chunk] of chunks.entries()) {
-    const note = (await summarize(buildChunkSummaryInstruction(chunk, i + 1, chunks.length))).trim();
+  for (const [i, batch] of batches.entries()) {
+    const instruction = buildChunkSummaryInstruction(
+      batch.join("\n\n"),
+      i + 1,
+      batches.length
+    );
+    const note = (await summarize(instruction)).trim();
     if (note) partials.push(note);
   }
-  if (partials.length <= 1) return partials[0] ?? "";
-  let combined = partials.join("\n\n");
-  const reduceWrapperTokens = await countTokens(
-    buildReduceInstruction("", directive)
-  );
-  const reduceBudget = Math.max(1, budgetTokens - reduceWrapperTokens);
-  const combinedTokens = await countTokens(combined);
-  if (combinedTokens > reduceBudget) {
-    const ratio = combined.length / Math.max(1, combinedTokens);
-    combined = combined.slice(0, Math.max(1, Math.floor(reduceBudget * ratio)));
-  }
-  return (await summarize(buildReduceInstruction(combined, directive))).trim();
+  return reducePartials(partials, deps);
 }
 function stripReasoning(text) {
   return text.replace(/<think\b[^>]*>[\s\S]*?<\/think\s*>/gi, "").replace(/<\/?think\b[^>]*>/gi, "").trim();
@@ -200,11 +267,12 @@ function compactStamp(date, tz) {
     day: "2-digit",
     hour: "2-digit",
     minute: "2-digit",
+    second: "2-digit",
     hour12: false
   }).formatToParts(date);
   const get = (t) => parts.find((p) => p.type === t)?.value ?? "";
   const hour = get("hour") === "24" ? "00" : get("hour");
-  return `${get("year")}-${get("month")}-${get("day")}-${hour}${get("minute")}`;
+  return `${get("year")}-${get("month")}-${get("day")}-${hour}${get("minute")}${get("second")}`;
 }
 function compactFilenames(stamp) {
   return { dump: `compact-${stamp}.md`, seed: `compact-${stamp}.seed.md` };
@@ -361,13 +429,16 @@ async function preprocess(ctl, userMessage) {
   const global = ctl.getGlobalPluginConfig(globalConfigSchematics);
   const trigger = (global.get("trigger") ?? "").trim() || "/compact";
   const { matched, note } = parseCompactTrigger(text, trigger);
-  console.log(
-    `[compact] trigger=${JSON.stringify(trigger)} matched=${matched} received=${JSON.stringify(text.slice(0, 160))}`
-  );
   if (!matched) return userMessage;
+  console.log("[compact] trigger matched");
   try {
     const history = await ctl.pullHistory();
+    const systemPrompt = history.getSystemPrompt();
     const messages = history.getMessagesArray().map((m) => ({ role: m.getRole(), text: m.getText() }));
+    const summaryMessages = [...messages];
+    if (systemPrompt.trim() && !messages.some((m) => m.role === "system")) {
+      summaryMessages.unshift({ role: "system", text: systemPrompt });
+    }
     if (messages.length === 0) {
       return "[compact] Nothing to export yet \u2014 this conversation is empty.";
     }
@@ -378,12 +449,12 @@ async function preprocess(ctl, userMessage) {
     console.log(`[compact] export dir=${JSON.stringify(dir)}`);
     await mkdir(dir, { recursive: true });
     const transcriptMd = serializeTranscript(messages, {
-      systemPrompt: history.getSystemPrompt(),
+      systemPrompt,
       generatedAt: humanStamp(now, tz),
       note
     });
     const dumpPath = join(dir, dump);
-    await writeFile(dumpPath, transcriptMd, "utf8");
+    await writeFile(dumpPath, transcriptMd, { encoding: "utf8", flag: "wx" });
     console.log(`[compact] wrote ${dumpPath}`);
     const lines = [
       "[compact] Exported this conversation.",
@@ -409,9 +480,9 @@ async function preprocess(ctl, userMessage) {
         };
         const countTokens = "countTokens" in source ? (text2) => source.countTokens(text2) : async (text2) => Math.ceil(text2.length / 4);
         console.log(
-          `[compact] summarizing ${messages.length} msgs, budget=${budgetTokens} tokens`
+          `[compact] summarizing ${summaryMessages.length} msgs, budget=${budgetTokens} tokens`
         );
-        summary = await summarizeTranscript(messages, {
+        summary = await summarizeTranscript(summaryMessages, {
           summarize,
           countTokens,
           budgetTokens,
@@ -427,7 +498,10 @@ async function preprocess(ctl, userMessage) {
         await writeFile(seedPath, `# Resume seed
 
 ${summary}
-`, "utf8");
+`, {
+          encoding: "utf8",
+          flag: "wx"
+        });
         console.log(`[compact] wrote seed ${seedPath}`);
         lines.push(
           `- Seed: ${seedPath}`,

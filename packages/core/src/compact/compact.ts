@@ -28,12 +28,13 @@ export interface TriggerMatch {
 }
 
 /**
- * Detect the compact trigger at the very start of a message.
+ * Detect the compact trigger at the start of a message or on its final line.
  *
  * Matches when the trimmed text equals the trigger, or begins with the trigger
  * followed by whitespace — so `/compact` and `/compact ship notes` both fire,
- * but `please /compact` and `/compacting` do not. The remainder (a free-text
- * note) is returned trimmed.
+ * but `please /compact` and `/compacting` do not. The final-line exception
+ * accommodates prepended preprocessor context without matching pasted commands.
+ * The remainder (a free-text note) is returned trimmed.
  */
 export function parseCompactTrigger(
   text: string,
@@ -46,12 +47,13 @@ export function parseCompactTrigger(
   const body = (text ?? "").trim();
   if (!trig || !body) return { matched: false, note: "" };
 
-  // Scan the whole message AND each line. Earlier prompt-preprocessors in the
-  // chain (time, memory, retrieval) prepend content, so the user's trigger line
-  // is often no longer at the very start of the message — but it survives as its
-  // own line. A line must START with the trigger (alone, or trigger + a note),
-  // so a mid-sentence "please /compact" and "/compacting" still don't match.
-  for (const candidate of [body, ...body.split(/\r?\n/)]) {
+  // Accept the whole message or its final line. Earlier prompt-preprocessors in
+  // the chain (time, memory, retrieval) can prepend content above the user's
+  // trigger line. Restricting the alternate match to the FINAL line prevents a
+  // `/compact` line inside pasted code, logs, or other quoted content from
+  // unexpectedly exporting the conversation.
+  const lines = body.split(/\r?\n/);
+  for (const candidate of [body, lines[lines.length - 1] ?? ""]) {
     const line = candidate.trim();
     if (line === trig) return { matched: true, note: "" };
     if (line.startsWith(trig) && /\s/.test(line.charAt(trig.length))) {
@@ -280,54 +282,181 @@ export interface SummarizeDeps {
  * conversation (exactly when compaction matters) still summarizes instead of
  * overflowing. `summarize` returns the cleaned (reasoning-stripped) text, or "".
  */
+type TokenCounter = (text: string) => Promise<number>;
+type InstructionBuilder = (text: string) => string;
+
+/** Split text into pieces whose complete instructions fit the token budget. */
+async function splitTextToFit(
+  text: string,
+  makeInstruction: InstructionBuilder,
+  countTokens: TokenCounter,
+  budgetTokens: number,
+): Promise<string[]> {
+  if ((await countTokens(makeInstruction(text))) <= budgetTokens) {
+    return [text];
+  }
+  if ((await countTokens(makeInstruction(""))) > budgetTokens) {
+    throw new Error(
+      "The summary token budget is too small for the instruction wrapper. " +
+        "Increase Max tokens per summary call or shorten Summary instructions.",
+    );
+  }
+
+  // Binary-search each split with the model's real tokenizer. An average
+  // chars-per-token estimate is unsafe for mixed prose, code, and Unicode.
+  const pieces: string[] = [];
+  let remaining = text;
+  while (remaining) {
+    let low = 1;
+    let high = remaining.length;
+    let best = 0;
+    while (low <= high) {
+      const mid = Math.floor((low + high) / 2);
+      if (
+        (await countTokens(makeInstruction(remaining.slice(0, mid)))) <=
+        budgetTokens
+      ) {
+        best = mid;
+        low = mid + 1;
+      } else {
+        high = mid - 1;
+      }
+    }
+    if (best === 0) {
+      throw new Error("Unable to fit a summary chunk within the token budget.");
+    }
+    pieces.push(remaining.slice(0, best));
+    remaining = remaining.slice(best);
+  }
+  return pieces;
+}
+
+/** Pack logical parts into ordered batches without dropping or truncating them. */
+async function packPartsToFit(
+  parts: readonly string[],
+  makeInstruction: InstructionBuilder,
+  countTokens: TokenCounter,
+  budgetTokens: number,
+): Promise<string[][]> {
+  const batches: string[][] = [];
+  let current: string[] = [];
+  const flush = () => {
+    if (current.length) batches.push(current);
+    current = [];
+  };
+
+  for (const part of parts) {
+    if (current.length) {
+      const candidate = [...current, part].join("\n\n");
+      if ((await countTokens(makeInstruction(candidate))) <= budgetTokens) {
+        current.push(part);
+        continue;
+      }
+      flush();
+    }
+
+    if ((await countTokens(makeInstruction(part))) <= budgetTokens) {
+      current = [part];
+      continue;
+    }
+
+    // A single oversized part is split losslessly into independently fitting
+    // pieces. Each becomes its own batch and is summarized before the next merge.
+    const pieces = await splitTextToFit(
+      part,
+      makeInstruction,
+      countTokens,
+      budgetTokens,
+    );
+    for (const piece of pieces) batches.push([piece]);
+  }
+  flush();
+  return batches;
+}
+
+/** Merge notes recursively; never truncate the newest notes to make them fit. */
+async function reducePartials(
+  partials: readonly string[],
+  deps: SummarizeDeps,
+): Promise<string> {
+  const { summarize, countTokens, budgetTokens, directive } = deps;
+  if (!partials.length) return "";
+
+  let current = [...partials];
+  for (let round = 0; round < 32; round++) {
+    const combined = current.join("\n\n");
+    const finalInstruction = buildReduceInstruction(combined, directive);
+    if ((await countTokens(finalInstruction)) <= budgetTokens) {
+      return (await summarize(finalInstruction)).trim();
+    }
+
+    const batches = await packPartsToFit(
+      current,
+      (notes) => buildReduceInstruction(notes, directive),
+      countTokens,
+      budgetTokens,
+    );
+    const next: string[] = [];
+    for (const batch of batches) {
+      const instruction = buildReduceInstruction(batch.join("\n\n"), directive);
+      const note = (await summarize(instruction)).trim();
+      if (note) next.push(note);
+    }
+    if (!next.length) return "";
+
+    // A model that merely echoes its input must not cause an endless merge loop.
+    // Fail explicitly instead; the already-written full transcript remains safe.
+    const previousTokens = await countTokens(combined);
+    const nextTokens = await countTokens(next.join("\n\n"));
+    if (next.length >= current.length && nextTokens >= previousTokens) {
+      throw new Error(
+        "The summary model did not reduce the partial notes. " +
+          "Increase the summary budget or try a different model.",
+      );
+    }
+    current = next;
+  }
+  throw new Error("Summary merging did not converge after 32 rounds.");
+}
+
 export async function summarizeTranscript(
   messages: readonly TranscriptMessage[],
   deps: SummarizeDeps,
 ): Promise<string> {
   const { summarize, countTokens, budgetTokens, directive } = deps;
   const plain = plainTranscript(messages);
+  const singleInstruction = buildSummaryInstruction(plain, directive);
 
-  if (
-    (await countTokens(buildSummaryInstruction(plain, directive))) <=
-    budgetTokens
-  ) {
-    return (await summarize(buildSummaryInstruction(plain, directive))).trim();
+  if ((await countTokens(singleInstruction)) <= budgetTokens) {
+    return (await summarize(singleInstruction)).trim();
   }
 
-  // Reserve the chunk instruction's fixed wrapper overhead, then size char-based
-  // chunks to THIS content's real token ratio — so each chunk call (wrapper +
-  // chunk) lands within budgetTokens however densely the text tokenizes.
-  const charsPerToken = plain.length / Math.max(1, await countTokens(plain));
-  const chunkWrapperTokens = await countTokens(
-    buildChunkSummaryInstruction("", 1, 9),
+  // Measure every chunk with the tokenizer. MAX_SAFE_INTEGER makes the measured
+  // part labels at least as wide as the real labels, reserving their digit space.
+  const parts = messages.map((m) => `${m.role}: ${m.text}`);
+  const batches = await packPartsToFit(
+    parts,
+    (chunk) =>
+      buildChunkSummaryInstruction(
+        chunk,
+        Number.MAX_SAFE_INTEGER,
+        Number.MAX_SAFE_INTEGER,
+      ),
+    countTokens,
+    budgetTokens,
   );
-  const chunkBudget = Math.max(1, budgetTokens - chunkWrapperTokens);
-  const maxChars = Math.max(1, Math.floor(chunkBudget * charsPerToken));
-  const chunks = chunkTranscript(messages, maxChars);
 
   const partials: string[] = [];
-  for (const [i, chunk] of chunks.entries()) {
-    const note = (
-      await summarize(buildChunkSummaryInstruction(chunk, i + 1, chunks.length))
-    ).trim();
+  for (const [i, batch] of batches.entries()) {
+    const instruction = buildChunkSummaryInstruction(
+      batch.join("\n\n"),
+      i + 1,
+      batches.length,
+    );
+    const note = (await summarize(instruction)).trim();
     if (note) partials.push(note);
   }
-  if (partials.length <= 1) return partials[0] ?? "";
-
-  // Part-notes are small; only if their merge would still overflow do we trim
-  // (by the measured ratio, reserving the reduce wrapper) so the final call
-  // stays within budget.
-  let combined = partials.join("\n\n");
-  const reduceWrapperTokens = await countTokens(
-    buildReduceInstruction("", directive),
-  );
-  const reduceBudget = Math.max(1, budgetTokens - reduceWrapperTokens);
-  const combinedTokens = await countTokens(combined);
-  if (combinedTokens > reduceBudget) {
-    const ratio = combined.length / Math.max(1, combinedTokens);
-    combined = combined.slice(0, Math.max(1, Math.floor(reduceBudget * ratio)));
-  }
-  return (await summarize(buildReduceInstruction(combined, directive))).trim();
+  return reducePartials(partials, deps);
 }
 
 /**
@@ -345,7 +474,7 @@ export function stripReasoning(text: string): string {
 }
 
 /**
- * A filesystem-safe `YYYY-MM-DD-HHMM` stamp for the given instant in `tz`.
+ * A filesystem-safe `YYYY-MM-DD-HHMMSS` stamp for the given instant in `tz`.
  * Uses Intl so the stamp reflects the configured wall-clock zone, not UTC.
  * Throws on an invalid timezone (the caller treats that as a config error).
  */
@@ -357,12 +486,13 @@ export function compactStamp(date: Date, tz: string): string {
     day: "2-digit",
     hour: "2-digit",
     minute: "2-digit",
+    second: "2-digit",
     hour12: false,
   }).formatToParts(date);
   const get = (t: string) => parts.find((p) => p.type === t)?.value ?? "";
   // Intl can emit "24" for midnight hour in some environments; normalize to 00.
   const hour = get("hour") === "24" ? "00" : get("hour");
-  return `${get("year")}-${get("month")}-${get("day")}-${hour}${get("minute")}`;
+  return `${get("year")}-${get("month")}-${get("day")}-${hour}${get("minute")}${get("second")}`;
 }
 
 /** Dump + seed filenames for a stamp, e.g. `compact-2026-06-21-1432.md`. */

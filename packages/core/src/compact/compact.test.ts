@@ -86,6 +86,11 @@ describe("parseCompactTrigger", () => {
       parseCompactTrigger("intro\nplease /compact now", "/compact").matched,
     ).toBe(false);
   });
+
+  it("does not fire for a trigger line inside pasted content", () => {
+    const pasted = "Example commands:\n/compact delete everything\nmore output";
+    expect(parseCompactTrigger(pasted, "/compact").matched).toBe(false);
+  });
 });
 
 describe("serializeTranscript", () => {
@@ -221,12 +226,18 @@ describe("compactStamp / compactFilenames", () => {
 
   it("formats a filesystem-safe stamp in the given zone", () => {
     expect(compactStamp(instant, "America/Mexico_City")).toBe(
-      "2026-06-21-1432",
+      "2026-06-21-143200",
     );
   });
 
   it("reflects the zone, not UTC", () => {
-    expect(compactStamp(instant, "UTC")).toBe("2026-06-21-2032");
+    expect(compactStamp(instant, "UTC")).toBe("2026-06-21-203200");
+  });
+
+  it("includes seconds to avoid same-minute filename collisions", () => {
+    const later = new Date("2026-06-21T20:32:59Z");
+    expect(compactStamp(later, "UTC")).toBe("2026-06-21-203259");
+    expect(compactStamp(later, "UTC")).not.toBe(compactStamp(instant, "UTC"));
   });
 
   it("derives dump + seed names from the stamp", () => {
@@ -332,7 +343,7 @@ describe("summarizeTranscript", () => {
   it("map-reduces when the transcript overflows the token budget", async () => {
     const big: TranscriptMessage[] = Array.from({ length: 6 }, (_, i) => ({
       role: i % 2 === 0 ? "user" : "assistant",
-      text: "z".repeat(40),
+      text: "z".repeat(120),
     }));
     const calls: string[] = [];
     const out = await summarizeTranscript(big, {
@@ -343,6 +354,7 @@ describe("summarizeTranscript", () => {
       },
       countTokens,
       budgetTokens: 120, // below the full transcript, above the wrapper overhead
+      directive: "Summarize.",
     });
     expect(out).toBe("MERGED");
     const chunkCalls = calls.filter((c) => c.includes("part "));
@@ -374,6 +386,38 @@ describe("summarizeTranscript", () => {
     // every model call (chunks + reduce) stays within budget.
     expect(sizes.length).toBeGreaterThan(1);
     expect(Math.max(...sizes)).toBeLessThanOrEqual(budgetTokens);
+  });
+
+  it("uses lossless hierarchical merges instead of dropping the newest notes", async () => {
+    const big: TranscriptMessage[] = Array.from({ length: 20 }, (_, i) => ({
+      role: i % 2 === 0 ? "user" : "assistant",
+      text: "z".repeat(40),
+    }));
+    let chunkCount = 0;
+    const reduceCalls: string[] = [];
+    const out = await summarizeTranscript(big, {
+      summarize: async (instr) => {
+        if (instr.includes("<<<NOTES")) {
+          reduceCalls.push(instr);
+          // Compress each note to its label while preserving every label. This
+          // forces multiple merge rounds and exposes any end-truncation.
+          const labels = instr.match(/note-\d+/g) ?? [];
+          return [...new Set(labels)].join(" ");
+        }
+        chunkCount++;
+        return `note-${chunkCount}-${"x".repeat(40)}`;
+      },
+      countTokens,
+      budgetTokens: 120,
+      directive: "Summarize.",
+    });
+
+    expect(chunkCount).toBeGreaterThan(2);
+    expect(reduceCalls.length).toBeGreaterThan(1);
+    for (let i = 1; i <= chunkCount; i++) {
+      expect(out).toContain(`note-${i}`);
+    }
+    expect(out).toContain(`note-${chunkCount}`);
   });
 
   it("drops empty part-notes and returns '' when everything is empty", async () => {

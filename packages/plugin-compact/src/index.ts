@@ -102,18 +102,21 @@ export async function preprocess(
   // "/compact" and no file is written. Defaulting keeps it working with no config.
   const trigger = (global.get("trigger") ?? "").trim() || "/compact";
   const { matched, note } = parseCompactTrigger(text, trigger);
-  // Log what compact actually received — earlier preprocessors in the chain can
-  // prepend content, so a typed "/compact" may not arrive at the start verbatim.
-  console.log(
-    `[compact] trigger=${JSON.stringify(trigger)} matched=${matched} received=${JSON.stringify(text.slice(0, 160))}`,
-  );
   if (!matched) return userMessage;
+  console.log("[compact] trigger matched");
 
   try {
     const history = await ctl.pullHistory();
+    const systemPrompt = history.getSystemPrompt();
     const messages: TranscriptMessage[] = history
       .getMessagesArray()
       .map((m) => ({ role: m.getRole(), text: m.getText() }));
+    // getMessagesArray() does not necessarily include the separately stored
+    // system prompt. Carry it into the hand-off summary as well as the export.
+    const summaryMessages = [...messages];
+    if (systemPrompt.trim() && !messages.some((m) => m.role === "system")) {
+      summaryMessages.unshift({ role: "system", text: systemPrompt });
+    }
 
     if (messages.length === 0) {
       return "[compact] Nothing to export yet — this conversation is empty.";
@@ -127,12 +130,14 @@ export async function preprocess(
     await mkdir(dir, { recursive: true });
 
     const transcriptMd = serializeTranscript(messages, {
-      systemPrompt: history.getSystemPrompt(),
+      systemPrompt,
       generatedAt: humanStamp(now, tz),
       note,
     });
     const dumpPath = join(dir, dump);
-    await writeFile(dumpPath, transcriptMd, "utf8");
+    // Never replace an earlier export, even if filenames collide or a link
+    // already exists at the destination. Second-resolution names make this rare.
+    await writeFile(dumpPath, transcriptMd, { encoding: "utf8", flag: "wx" });
     console.log(`[compact] wrote ${dumpPath}`);
 
     const lines = [
@@ -184,10 +189,10 @@ export async function preprocess(
             ? (text: string) => source.countTokens(text)
             : async (text: string) => Math.ceil(text.length / 4);
         console.log(
-          `[compact] summarizing ${messages.length} msgs, budget=${budgetTokens} tokens`,
+          `[compact] summarizing ${summaryMessages.length} msgs, budget=${budgetTokens} tokens`,
         );
         summary =
-          (await summarizeTranscript(messages, {
+          (await summarizeTranscript(summaryMessages, {
             summarize,
             countTokens,
             budgetTokens,
@@ -200,7 +205,10 @@ export async function preprocess(
       }
       if (summary) {
         const seedPath = join(dir, seed);
-        await writeFile(seedPath, `# Resume seed\n\n${summary}\n`, "utf8");
+        await writeFile(seedPath, `# Resume seed\n\n${summary}\n`, {
+          encoding: "utf8",
+          flag: "wx",
+        });
         console.log(`[compact] wrote seed ${seedPath}`);
         lines.push(
           `- Seed: ${seedPath}`,

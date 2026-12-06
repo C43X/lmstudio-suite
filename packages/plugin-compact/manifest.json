@@ -1,8 +1,8 @@
 {
   "name": "compact",
-  "owner": "kosmix",
+  "owner": "C43X",
   "type": "plugin",
   "runner": "node",
-  "revision": 9,
+  "revision": 1,
   "tags": ["compact", "context", "export", "transcript", "prompt-preprocessor"]
 }

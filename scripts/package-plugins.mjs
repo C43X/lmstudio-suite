@@ -133,9 +133,10 @@ for (const plugin of PLUGINS) {
   });
 
   if (writeLock) {
-    execFileSync("npm", ["install", "--package-lock-only", "--no-audit", "--no-fund"], {
+    execFileSync(process.platform === "win32" ? "npm.cmd" : "npm", ["install", "--package-lock-only", "--no-audit", "--no-fund"], {
       cwd: outDir,
       stdio: "inherit",
+      shell: process.platform === "win32",
     });
   }
 

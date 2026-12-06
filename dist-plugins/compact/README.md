@@ -1,6 +1,6 @@
 # compact
 
-Type **`/compact`** in a chat to **export the whole conversation to a file** and get a paste-ready **seed summary** for a fresh chat. The local model's own `/compact`.
+Type **`/compact`** in a chat to **export the conversation's text to a file** and get a paste-ready **seed summary** for a fresh chat. The local model's own `/compact`.
 
 Part of [lmstudio-suite](https://github.com/kosm1x/lmstudio-suite).
 
@@ -8,7 +8,7 @@ Part of [lmstudio-suite](https://github.com/kosm1x/lmstudio-suite).
 
 ## How it works
 
-Send a message that **starts with** the trigger (default `/compact`, optionally followed by a note):
+Send a message that **starts with** the trigger (default `/compact`, optionally followed by a note). If another preprocessor has prepended context, the trigger may instead be the **final line**. A trigger line inside pasted code or logs does not fire:
 
 1. The prior conversation is written to `compact-<timestamp>.md` (the `/compact` message itself is excluded).
 2. If "write a seed summary" is on, the current model summarizes the conversation into `compact-<timestamp>.seed.md`.
@@ -19,8 +19,8 @@ Then open **New Chat** and paste the summary to continue with less context.
 ```
 /compact ship notes
 → [compact] Exported this conversation.
-  - Transcript: …/compact-2026-06-21-1432.md
-  - Seed:       …/compact-2026-06-21-1432.seed.md
+  - Transcript: …/compact-2026-06-21-143200.md
+  - Seed:       …/compact-2026-06-21-143200.seed.md
 
   Summary for the next chat:
   We were building plugin-compact; chose a preprocessor because tools
@@ -29,7 +29,7 @@ Then open **New Chat** and paste the summary to continue with less context.
 
 ## Configuration
 
-- **Compact trigger** — the word that fires an export (default `/compact`). Must be the start of the message; `/compacting` and `please /compact` do **not** match.
+- **Compact trigger** — the word that fires an export (default `/compact`). Must be the start of the message or its final line after prepended preprocessor context; `/compacting`, `please /compact`, and trigger lines inside pasted content do **not** match.
 - **Export directory** — folder for the `.md` + `.seed.md` files. Blank = the plugin's per-prediction working directory.
 - **Timezone** — IANA name (e.g. `America/Mexico_City`) for the filename timestamp. Blank = this machine's timezone.
 - **Enable /compact** — watch for the trigger (on by default).
@@ -41,8 +41,10 @@ Then open **New Chat** and paste the summary to continue with less context.
 ## Notes
 
 - The export is **preprocessor-only** — there is no tool, because only the preprocessor's controller exposes `pullHistory()`.
-- **Long conversations are summarized in chunks (map-reduce).** A conversation that won't fit the budget is split into **Max tokens per summary call**-sized parts (measured with the model's tokenizer), each part summarized, then the part-notes merged into one seed. This is slower (several model calls) but means compaction works on exactly the big conversations that need it, instead of overflowing the context and producing nothing.
+- **Long conversations are summarized in chunks (map-reduce).** A conversation that won't fit the budget is split into **Max tokens per summary call**-sized parts (measured with the model's tokenizer), each part summarized, then the part-notes merged into one seed. Oversized note sets are merged hierarchically without truncating the newest notes. This is slower (several model calls) but means compaction works on exactly the big conversations that need it, instead of overflowing the context and producing nothing.
 - The summary is best-effort: if the model errors or returns nothing, the **full transcript is still written** and you're told why (the failure reason, or that the model returned nothing).
 - After a `/compact`, the model still generates a brief reply to the status note — a preprocessor can't suppress the follow-on turn. It's harmless; the useful artifacts are the two files.
+- Exports use second-resolution timestamps and exclusive file creation, so an existing transcript or seed is never overwritten.
+- **Privacy:** exports contain the system prompt and message text in plaintext. Summarization sends that text to the currently selected model; a remote model would therefore receive it. Images and structured tool-call metadata are not archived.
 
 MIT licensed.
